@@ -1,0 +1,66 @@
+diff --git a/rag_engine.py b/rag_engine.py
+index 339e3d6..54ea121 100644
+--- a/rag_engine.py
++++ b/rag_engine.py
+@@ -4,12 +4,13 @@ from dotenv import load_dotenv
+ 
+ from langchain_community.document_loaders import PyPDFLoader
+ from langchain_text_splitters import RecursiveCharacterTextSplitter
+-from langchain_huggingface import HuggingFaceEmbeddings
++from langchain_core.embeddings import Embeddings
++from fastembed import TextEmbedding
+ from langchain_community.vectorstores import FAISS
+ from langchain_groq import ChatGroq
+ from langchain_core.documents import Document
+ from rank_bm25 import BM25Okapi
+-from sentence_transformers import CrossEncoder
++from fastembed.rerank.cross_encoder import TextCrossEncoder
+ from langgraph.graph import StateGraph, END
+ 
+ load_dotenv()
+@@ -22,10 +23,23 @@ if not os.getenv("GROQ_API_KEY"):
+         pass
+ 
+ EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+-RERANK_MODEL = "BAAI/bge-reranker-base"
++RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
+ 
+-embeddings = HuggingFaceEmbeddings(model_name=EMBED_MODEL)
+-reranker = CrossEncoder(RERANK_MODEL)
++class FastEmbedAdapter(Embeddings):
++    """Light ONNX embeddings (no PyTorch) to keep memory low for free hosting."""
++
++    def __init__(self, model_name: str):
++        self.model = TextEmbedding(model_name=model_name)
++
++    def embed_documents(self, texts):
++        return [v.tolist() for v in self.model.embed(texts)]
++
++    def embed_query(self, text):
++        return next(iter(self.model.query_embed(text))).tolist()
++
++
++embeddings = FastEmbedAdapter(EMBED_MODEL)
++reranker = TextCrossEncoder(model_name=RERANK_MODEL)
+ llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0)
+ 
+ 
+@@ -56,8 +70,7 @@ class HybridRetriever:
+ 
+         fused_docs = [doc_map[k] for k, _ in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)[:8]]
+ 
+-        pairs = [[query, d.page_content] for d in fused_docs]
+-        scores = reranker.predict(pairs)
++        scores = list(reranker.rerank(query, [d.page_content for d in fused_docs]))
+         ranked = sorted(zip(fused_docs, scores), key=lambda x: x[1], reverse=True)
+         return ranked[:top_k]
+ 
+@@ -91,7 +104,7 @@ def build_rag_graph(retriever: HybridRetriever):
+ 
+     def grade_node(state: GraphState):
+         top_score = float(state["retrieved_with_scores"][0][1]) if state["retrieved_with_scores"] else -10.0
+-        return {"is_relevant": top_score > -2.5}
++        return {"is_relevant": top_score > -8.0}
+ 
+     def generate_node(state: GraphState):
+         if not state["is_relevant"]:
